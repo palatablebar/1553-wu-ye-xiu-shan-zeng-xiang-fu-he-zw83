@@ -1,6 +1,6 @@
 import argparse
 from functools import cache
-from json import dumps
+from json import dumps, loads
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,13 +24,28 @@ def limits(capacity=12,strategy='balanced'):
 def public_plan(payload):
     if not isinstance(payload,dict):
         raise ValueError('须为 JSON 对象')
-    legal={'records','as_of','capacity','strategy'} if 'records' in payload else {'capacity','strategy'}
+    legal={'records','as_of','capacity','strategy','receipts'} if 'records' in payload else {'capacity','strategy','receipts'}
     if payload.keys()-legal:
         raise ValueError('单据字段未登记')
     options=limits(payload.get('capacity',12),payload.get('strategy','balanced'))
+    receipts=_normalized_receipts(payload.get('receipts'))
     if 'records' not in payload:
         return preview(options.capacity,options.strategy)
-    return execute(payload['records'],options.capacity,options.strategy,as_of=payload.get('as_of',96))
+    return execute(payload['records'],options.capacity,options.strategy,
+                   as_of=payload.get('as_of',96),receipts=receipts)
+
+
+def _normalized_receipts(value):
+    if value is None:
+        return None
+    if not isinstance(value,list) or not value:
+        raise ValueError('回执须为非空数组')
+    normalized=[]
+    for item in value:
+        if not isinstance(item,dict) or not {'key','outcome','result_day'} <= item.keys():
+            raise ValueError('回执须包含 key、outcome、result_day')
+        normalized.append((item['key'],item['outcome'],item['result_day']))
+    return normalized
 
 
 class WorkbenchView(MethodView):
@@ -81,6 +96,8 @@ def cli_evaluate(options):
     request_data={'capacity':options.capacity,'strategy':options.strategy}
     if options.input:
         request_data.update(open_fixture(options.input))
+    if options.receipts:
+        request_data['receipts']=loads(options.receipts.read_text(encoding='utf-8'))
     return dumps(public_plan(request_data),ensure_ascii=False,indent=2,allow_nan=False)+'\n'
 
 
@@ -92,6 +109,7 @@ def main():
     parser.add_argument('--strategy',default='balanced')
     parser.add_argument('--input',type=Path)
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--receipts',type=Path,help='收班回执 JSON 文件（key/outcome/result_day 数组）')
     options=parser.parse_args()
     if options.command=='serve':
         from waitress import serve

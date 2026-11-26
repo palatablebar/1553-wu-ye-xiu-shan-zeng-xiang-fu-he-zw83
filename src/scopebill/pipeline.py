@@ -9,6 +9,7 @@ from .change_scorecard import service as model_service
 from .addendum_replay import service as calibration_service
 from .building_portfolio import service as monitor_service
 from .survey_budget import service as dispatch_service
+from .survey_budget import shift_session as shift_service
 from .price_evidence import service as audit_service
 from .approval_dates import contracts as window_contract
 
@@ -65,6 +66,7 @@ def rows_for(plan, scored, vectors):
         order.append({'key': job.key, 'zone': job.cohort, 'estimate': job.estimate, 'interval': interval,
                       'state': job.state, 'cost': job.cost, 'reason': job.reason, 'evidence': job.summary,
                       'drivers': driver, 'missing': len(point.missing), 'hits': list(job.rule_hits),
+                      'inclusion': job.inclusion, 'channel': job.channel, 'receipt': job.receipt,
                       'measurements': dict(zip(('extra_pct', 'revisions', 'photos', 'quote_age', 'works', 'vendor_lag'), point.input_values, strict=True)),
                       'unmeasured': list(point.missing), 'operations': feature_service.business_factors(vectors[job.key])})
     return order
@@ -105,7 +107,19 @@ def calibrate_cell(source, oversight):
     return parameters,verified,output
 
 
-def execute(documents, capacity=12, mode='balanced', *, as_of=96):
+def _calibration_payload(report):
+    if report is None:
+        return None
+    return {'method': report.method, 'sampled': report.sampled, 'positives': report.positives,
+            'negatives': report.negatives, 'late': report.late, 'rejected': report.rejected,
+            'base': report.base, 'gain': report.gain,
+            'rows': [{'key': key, 'inclusion': inclusion, 'estimate': estimate,
+                      'outcome': outcome, 'disposition': disposition, 'calibrated': calibrated}
+                     for key, inclusion, estimate, outcome, disposition, calibrated in report.rows]}
+
+
+def execute(documents, capacity=12, mode='balanced', *, as_of=96, receipts=None,
+            shift_ledger=None):
     intake, windows, state = worksheet(documents,as_of)
     features = feature_service.transform_windows(windows,state)
     kernel, fitted_calibration, (recent, shift) = calibrate_cell(features, state)
@@ -114,8 +128,35 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     previous=monitor_service.fit_baseline(features.train,state.fingerprint)
     drift=monitor_service.scan_current(previous,features.live,state.fingerprint)
     coverage=monitor_service.coverage_by_group(features.calibration,features.live)
-    allocation=dispatch_service.plan_jobs(checked_live,drift.domain,capacity,mode)
-    closed=audit_service.close_batch(documents,intake,windows,allocation,state.fingerprint,kernel.name,mode)
+    policy_hash=audit_service.policy_fingerprint(capacity,mode,state.fingerprint,kernel.name)
+    identity = dispatch_service.shift_identity(
+        [line.raw.cohort for line in checked_live], mode, capacity,
+        [line.raw.key for line in checked_live])
+    lock = shift_ledger.get(identity) if shift_ledger is not None else None
+    allocation, session = dispatch_service.allocate(
+        checked_live, drift.domain,
+        dispatch_service.Policy.select(capacity, mode),
+        mode=mode, identity=identity, policy_hash=policy_hash,
+        ledger=shift_ledger, lock=lock)
+    if receipts:
+        normalized = []
+        for item in receipts:
+            if isinstance(item, dict):
+                normalized.append((item['key'], item['outcome'], item['result_day']))
+            else:
+                normalized.append(tuple(item))
+        session = shift_service.register_receipts(session, normalized, as_of)
+        if shift_ledger is not None:
+            shift_ledger.open(session)
+        receipt_by_key = {r.key: r for r in session.receipts}
+        jobs = tuple(job.change(receipt=shift_service.receipt_disposition(receipt_by_key[job.key]))
+                     if job.key in receipt_by_key else job for job in allocation.jobs)
+        allocation = dispatch_service.Plan(jobs, allocation.capacity, allocation.balance,
+                                           allocation.used_by_group, allocation.seed, allocation.draw)
+    calibration_report = shift_service.close_shift(session) if session.receipts else None
+    closed=audit_service.close_batch(documents,intake,windows,allocation,state.fingerprint,kernel.name,mode,
+                                     sampling=tuple((job.key, job.inclusion, job.channel, job.receipt)
+                                                    for job in allocation.jobs))
     performance=calibration_service.performance(evaluated)
     states = dict(closed.totals.states)
     overview = [
@@ -132,6 +173,9 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     sector = calibration_service.sector_replay(evaluated, 0.5)
     operating_shift = monitor_service.shop_floor_shift(features.train, features.live)
     field_evidence = audit_service.sign_field_evidence(row_list, allocation)
+    sampling_register = audit_service.sampling_evidence(
+        row_list, allocation, tuple((r.key, r.outcome, r.result_day, r.on_time, r.included)
+                                    for r in session.receipts))
     features_glance = feature_service.feature_evidence(state) + feature_service.measure_review(features)
     weight_rows = [{'量测': key, '取值': value} for key, value in kernel.evidence]
     ignored = [issue.evidence() for issue in intake.issues]
@@ -143,8 +187,21 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         stage_at(4, f'{fitted_calibration.method} · {performance.status} · {performance.count} 条回放实绩', calibration_service.calibration_evidence(performance) + [overtime] + sector),
         stage_at(5, f'{drift.status} · {len(drift.domain)} 张单据需外推判读', monitor_service.shift_evidence(drift, coverage) + operating_shift),
         stage_at(6, f'本班占用 {allocation.capacity-allocation.balance} / {allocation.capacity} 个工位单位', dispatch_service.action_evidence(allocation) + dispatch_service.operating_group(checked_live, allocation)),
-        stage_at(7, f'处置凭证 {closed.stamp} · 额度守恒', audit_service.reconciliation_evidence(closed) + field_evidence['执行业务单']),
+        stage_at(7, f'处置凭证 {closed.stamp} · 抽查种子 {allocation.seed} · 额度守恒',
+                 audit_service.reconciliation_evidence(closed) + field_evidence['执行业务单']
+                 + [{'抽查凭证': '入选概率/工位/回执核对'}] + sampling_register),
     ]
+    if calibration_report is not None:
+        calibration_rows = [{'校准方式': calibration_report.method,
+                             '合格实绩': calibration_report.sampled,
+                             '阳性': calibration_report.positives, '阴性': calibration_report.negatives,
+                             '迟到回执': calibration_report.late, '拒收回执': calibration_report.rejected,
+                             '实绩先验': calibration_report.base, '收缩系数': calibration_report.gain}]
+        calibration_rows += [{'单号': key, '入选概率': inclusion, '原预测': estimate,
+                              '实绩': outcome, '回执处置': disposition, '校准值': calibrated}
+                             for key, inclusion, estimate, outcome, disposition, calibrated
+                             in calibration_report.rows]
+        details[7]['records'].extend([{'收班校准': '入选机会纠偏'}] + calibration_rows)
     details[6]['operating_rows'] = operating_rows
     details[6]['operating_title'] = '增项附件核对单'
     points = [{'label': row['key'], 'value': row['estimate'], 'state': row['state'], 'zone': row['zone'],
@@ -163,7 +220,9 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     overview_report = {'capacity' : capacity, 'mode': mode, 'as_of': as_of, 'sample_hash': closed.batch_hash,
               'policy_hash': closed.policy_hash, 'feature_stamp': state.fingerprint,
               'model': kernel.name, 'run_id': closed.stamp, 'object_name': DISPLAY['object_name'],
-              'unit': DISPLAY['unit'], 'sections': details, 'flow_counts': list(states.items()),
+              'unit': DISPLAY['unit'], 'shift_id': session.identity, 'draw_seed': allocation.seed,
+              'shift_calibration': _calibration_payload(calibration_report),
+              'sections': details, 'flow_counts': list(states.items()),
               'measures': {'extra_pct': ('增项金额占比', '%'),
  'revisions': ('工程量签单修订', '次'),
  'photos': ('抽验影像证据', '张'),
@@ -175,4 +234,5 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
 
 def preview(capacity=12, mode='balanced'):
     fixture = open_fixture()
-    return execute(fixture['records'], capacity, mode, as_of=fixture['as_of'])
+    return execute(fixture['records'], capacity, mode, as_of=fixture['as_of'],
+                   shift_ledger=shift_service.ledger)

@@ -28,3 +28,4 @@ class BatchReceipt:
     policy_hash: str
     totals: LedgerCheck
     decisions: tuple[tuple[str, str, int, str, float], ...]
+    sampling: tuple[tuple[str, float, str, str | None], ...] = ()

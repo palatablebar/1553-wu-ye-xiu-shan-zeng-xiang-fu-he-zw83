@@ -44,14 +44,14 @@ def check_flow(intake, windows, dispatched):
                        dispatched.capacity,spend,dispatched.balance,tuple(sorted(phases.items())))
 
 
-def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode):
+def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode, sampling=()):
     summarized=check_flow(intake,windows,dispatched)
     origin=data_fingerprint(dataset)
     policy=policy_fingerprint(dispatched.capacity,mode,feature_id,model_kind)
     entries=tuple((row.key,row.state,row.cost,row.reason,row.estimate) for row in dispatched.jobs)
     with_rows=tuple(sha256(emit_bytes(row)).hexdigest() for row in entries)
     stamp=blake2s(emit_bytes((origin,policy,with_rows,asdict(summarized))),digest_size=8).hexdigest()
-    return BatchReceipt(stamp,origin,policy,summarized,entries)
+    return BatchReceipt(stamp,origin,policy,summarized,entries,tuple(sampling))
 
 
 def compare(before, after):
@@ -82,6 +82,36 @@ def sign_field_evidence(rows, allocation):
     if selected != original:
         raise ArithmeticError('分派凭证与作业单互相矛盾')
     return {'工位使用':spent, '执行业务单':document_control(rows)}
+
+
+def sampling_evidence(rows, allocation, receipts=()):
+    """抽查凭证：核对入选概率、工位用量与回执状态，确保凭证与作业单一致。"""
+    dispatched = {job.key: job for job in allocation.jobs if job.state == '已分派'}
+    receipt_by_key = {row[0]: row for row in receipts}
+    register = []
+    for row in rows:
+        key = row['key']
+        inclusion = row.get('inclusion', 0.0)
+        channel = row.get('channel', '观察')
+        if row['state'] == '已分派':
+            if not (0.0 < inclusion <= 1.0):
+                raise ArithmeticError('中签单缺少有效的入选概率凭证')
+        elif inclusion < 0 or inclusion > 1:
+            raise ArithmeticError('入选概率超出 [0,1] 区间')
+        receipt_state = None
+        if key in receipt_by_key:
+            record = receipt_by_key[key]
+            if row['state'] != '已分派':
+                receipt_state = 'NOT_SAMPLED'
+            else:
+                receipt_state = 'ON_TIME' if record[3] else 'LATE'
+        register.append({'单号': key, '作业区': row['zone'], '处置': row['state'],
+                         '入选概率': round(inclusion, 6), '抽查渠道': channel,
+                         '工位用量': row['cost'], '回执状态': receipt_state})
+    # 中签集合必须与派单方案完全一致。
+    if {item['单号'] for item in register if item['处置'] == '已分派'} != set(dispatched):
+        raise ArithmeticError('抽查凭证的中签集合与派单方案不符')
+    return register
 
 
 def intervention_summary(rows):

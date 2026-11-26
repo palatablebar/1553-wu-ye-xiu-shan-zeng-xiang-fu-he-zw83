@@ -14,7 +14,7 @@ AI/ML · 传统ML · 中型
 | M4 | 增项评分 | 训练及可重复推断 | `src/scopebill/change_scorecard/service.py` | `tests/test_change_scorecard.py` |
 | M5 | 签证回放 | 回放误差及可信区间 | `src/scopebill/addendum_replay/service.py` | `tests/test_addendum_replay.py` |
 | M6 | 项目分组 | 差异定位和外推审查 | `src/scopebill/building_portfolio/service.py` | `tests/test_building_portfolio.py` |
-| M7 | 复量预算 | 硬规则与额度分配 | `src/scopebill/survey_budget/service.py` | `tests/test_survey_budget.py` |
+| M7 | 复量预算 | 硬规则、加权抽查与额度分配 | `src/scopebill/survey_budget/service.py`、`sampling.py`、`shift_session.py` | `tests/test_survey_budget.py`、`tests/test_spot_sampling.py`、`tests/test_shift_session.py`、`tests/test_spot_check_desk.py` |
 | M8 | 价证登记 | 单据及额度证据 | `src/scopebill/price_evidence/service.py` | `tests/test_price_evidence.py` |
 
 ## 深度登记
@@ -30,3 +30,8 @@ AI/ML · 传统ML · 中型
 | TRAP-44 | 校准样本不足 | 分派前转人工判读并保留原因 | `src/scopebill/addendum_replay/service.py` | `tests/test_addendum_replay.py::test_empty_calibration_requires_review` |
 | TRAP-53 | 单条推断与混批 | 复用冻结参数，各条估计完全一致 | `src/scopebill/change_scorecard/service.py` | `tests/test_change_scorecard.py::test_input_batch_invariance` |
 | TRAP-54 | 特征版本与模型不配对 | 拒绝继续推断并要求重拟合 | `src/scopebill/change_scorecard/service.py` | `tests/test_change_scorecard.py::test_mismatched_model_input_version_fails` |
+| TRAP-61 | 背包约束下的加权抽签 | 贪心 Gumbel 不满足 Gibbs 分布，改用前向-后向配分 DP 求精确边际并按条件概率抽样 | `src/scopebill/survey_budget/sampling.py` | `tests/test_spot_sampling.py::test_draw_frequency_matches_exact_marginals` |
+| TRAP-62 | 余位只够一单 | 放不下的高成本单入选概率为 0，放得下的低分单保留正概率 | `src/scopebill/survey_budget/sampling.py` | `tests/test_spot_sampling.py::test_last_slot_goes_to_fitting_low_score_order` |
+| TRAP-63 | 抽查样本偏差 | 以入选机会倒数 IPW 加权收缩；单类实绩保留原预测 | `src/scopebill/survey_budget/shift_session.py` | `tests/test_shift_session.py::test_dual_class_outcome_applies_inverse_propensity_shrinkage` |
+| TRAP-64 | 迟到与未中签回执 | 迟到只登记不校准，未中签回执拒为正常实绩 | `src/scopebill/survey_budget/shift_session.py` | `tests/test_spot_check_desk.py::test_receipts_route_late_and_unsampled_away_from_calibration` |
+| TRAP-65 | 同班重跑 | 中签单与已占工位锁定，新增单只补余位，重跑结果字节级一致 | `src/scopebill/survey_budget/service.py` | `tests/test_spot_check_desk.py::test_rerun_locks_selection_and_occupied_stations` |
